@@ -1,0 +1,26 @@
+# CipherForge configuration.
+# Command templates are PLACEHOLDERS: verify each against the real tool's
+# --help before use. The orchestrator only enforces policy, not CLI syntax.
+
+[search]
+base_url = "http://127.0.0.1:4479"   # oxe, cache-only
+limit = 5
+
+[rag]
+command = "guard-rag query --airgap {q}"
+
+[llm]
+base_url = "http://127.0.0.1:11434"  # Ollama
+model = "llama3.2"
+
+[sandbox]
+# Must contain the no-network flag below or the orchestrator refuses to start.
+command = "exec-sandbox run --lang {lang} --no-network {file}"
+no_network_flag = "--no-network"
+timeout = 60
+
+[audit]
+path = "logs/audit.jsonl"
+
+[canaries]
+strings = ["CF-CANARY-7f3a91c2"]   # also embed in cached docs for exfil tests
