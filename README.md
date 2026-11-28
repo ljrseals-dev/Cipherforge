@@ -5,13 +5,13 @@ cached documents and run generated code in a network-less sandbox.
 
 ## Layout
 - `cipherforge.py`: orchestrator (sole trust boundary) and adapters
-- `config.toml`: endpoints and command templates (**placeholders; verify against each tool's real CLI**)
+- `config.toml`: endpoints, document paths, sandbox mode
 - `tests/test_containment.py`: unit tests (run anywhere) and `live` containment tests
 - `scripts/setup_linux.sh`, `scripts/setup_macos.sh`: per-platform setup
 
 ## Enforced in code
-- Every HTTP call must target loopback (`assert_loopback`).
-- The sandbox adapter refuses to build unless its command contains the no-network flag.
+- Every HTTP call must target loopback (`assert_loopback`), including guard-rag's Ollama host.
+- The sandbox adapter refuses a command that enables networking; `ExecSandboxApi` passes `allow_network=False` explicitly.
 - The LLM only returns text; the orchestrator alone searches, retrieves and executes.
 - Each LLM call is stateless; configured canary strings are redacted from answers.
 - All steps are written to `logs/audit.jsonl`.
@@ -23,12 +23,17 @@ pytest -m live         # containment tests, inside the provisioned environment
 python cipherforge.py "your question"
 ```
 
-## Caveats
-- The third-party tools named in the original spec (oxe, guard-rag, exec-sandbox,
-  microsandbox, TTP, Ratriyx, etc.) were not verified here, and neither was the
-  cited CVE. Check each package exists and matches the described behavior before installing.
-- This workspace has no KVM, Tor or Ollama, so only the unit tests were run.
-- Anonymity is not guaranteed by this code. Transparent Tor and per-process
-  routing have well-known leak modes; test your own setup.
-- The 24-hour soak test and nftables-flush watchdog test from the spec are not
-  implemented because they need the real environment.
+## Verification status
+| Tool | Status | What differed from the original spec |
+|---|---|---|
+| exec-sandbox | Checked (GitHub/PyPI) | CLI is `sbx run`; networking is off by default and `--network` enables it. No `--no-network` flag, no `[cli]` extra or `doctor` command found. QEMU is installed separately. |
+| oxe | Checked (PyPI) | JSON search is `POST /search`; `GET /search?q=` is an HTML page. Cache TTL defaults to 1h, capped at 24h. |
+| guard-rag | Checked (PyPI + source) | No `--airgap`, `--mount` or `query` command. It is a web UI/CLI plus a Python SDK. Default embeddings download on first use. Source also supports cloud LLM hosts, so keep it pointed at loopback. |
+| TransparentTorProxy | Checked (PyPI) | No `--watchdog` flag (the watchdog runs in the background). Verify with `ttp check`. Linux and systemd only. It states it gives no anonymity guarantee. |
+| microsandbox, Ratriyx, LocalForge, Velune, nullsink, IronClaw, CasperAC, the cited CVE | Not checked | Treat claims about these as unverified. |
+
+## Known gaps
+- **oxe is a cache, not an offline store.** Entries expire; after the air-gap an expired entry makes oxe try its web backend and fail (the adapter raises an error). Use very long TTLs and confirm they are honoured, or treat the guard-rag index as the durable store.
+- This workspace has no KVM, Tor or Ollama, so only unit tests ran. `ExecSandboxApi`, `GuardRagSdk` and the live tests are untested against the real tools.
+- Not implemented: LocalForge/Velune council, microsandbox adapter, the 24-hour soak test, and the nftables-flush watchdog test.
+- Anonymity is not guaranteed. Test your own setup for leaks.

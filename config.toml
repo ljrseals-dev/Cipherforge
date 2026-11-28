@@ -1,22 +1,25 @@
-# CipherForge configuration.
-# Command templates are PLACEHOLDERS: verify each against the real tool's
-# --help before use. The orchestrator only enforces policy, not CLI syntax.
+# CipherForge configuration. Interfaces below were checked against the
+# projects' own docs/source (oxe, guard-rag, exec-sandbox, TTP) in Nov 2026.
 
 [search]
-base_url = "http://127.0.0.1:4479"   # oxe, cache-only
+base_url = "http://127.0.0.1:4479"   # oxe (POST /search)
 limit = 5
 
 [rag]
-command = "guard-rag query --airgap {q}"
+paths = ["./papers"]                  # documents indexed by guard-rag
+storage_dir = ".guardrag_storage"     # FAISS indices, built before the air-gap
 
 [llm]
-base_url = "http://127.0.0.1:11434"  # Ollama
+base_url = "http://127.0.0.1:11434"  # Ollama (also used by guard-rag)
 model = "llama3.2"
 
 [sandbox]
-# Must contain the no-network flag below or the orchestrator refuses to start.
-command = "exec-sandbox run --lang {lang} --no-network {file}"
-no_network_flag = "--no-network"
+# "api": exec-sandbox Python API with allow_network=False (preferred)
+# "cli": `sbx run <file>`; networking is off by default, so the template
+#        must NOT contain the forbidden flag or the orchestrator refuses to start.
+kind = "cli"
+command = "sbx run {file}"
+forbidden_flag = "--network"
 timeout = 60
 
 [audit]

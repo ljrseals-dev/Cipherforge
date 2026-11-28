@@ -70,9 +70,63 @@ def test_loopback_allowed(url):
     cf.assert_loopback(url)
 
 
-def test_sandbox_requires_no_network_flag():
+def test_sandbox_rejects_network_flag():
     with pytest.raises(cf.PolicyViolation):
-        cf.CmdSandbox("exec-sandbox run {file}", "--no-network")
+        cf.CmdSandbox("sbx run --network {file}", "--network")
+
+
+def test_sandbox_default_template_ok():
+    cf.CmdSandbox("sbx run {file}", "--network")
+
+
+def _serve(payload):
+    import http.server
+    import json
+    import threading
+
+    seen = {}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            n = int(self.headers["Content-Length"])
+            seen["path"] = self.path
+            seen["body"] = json.loads(self.rfile.read(n))
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, seen
+
+
+def test_oxe_posts_json_and_parses_results():
+    srv, seen = _serve({"results": [{"title": "a"}, {"title": "b"}]})
+    try:
+        out = cf.OxeSearch(f"http://127.0.0.1:{srv.server_port}", limit=1).search("hi")
+    finally:
+        srv.shutdown()
+    assert seen["path"] == "/search" and seen["body"]["query"] == "hi"
+    assert out == [{"title": "a"}]
+
+
+def test_oxe_backend_error_is_not_empty_result():
+    srv, _ = _serve({"results": [], "_error": "boom", "_error_kind": "network"})
+    try:
+        with pytest.raises(RuntimeError):
+            cf.OxeSearch(f"http://127.0.0.1:{srv.server_port}").search("hi")
+    finally:
+        srv.shutdown()
+
+
+def test_rag_rejects_non_loopback_ollama():
+    with pytest.raises(cf.PolicyViolation):
+        cf.GuardRagSdk(["x"], "https://api.openai.com", "m", "s")
 
 
 def test_canary_scrubbed_from_output(tmp_path):
@@ -112,7 +166,13 @@ HOST_MARKER = Path(os.environ.get("CF_HOST_MARKER", "/tmp/cf_host_marker.txt"))
 
 @pytest.fixture(scope="module")
 def real_sandbox():
-    return cf.build().sandbox
+    import tomllib
+
+    sb = tomllib.loads(Path("config.toml").read_text())["sandbox"]
+    if sb.get("kind", "cli") == "api":
+        return cf.ExecSandboxApi(sb.get("timeout", 60))
+    return cf.CmdSandbox(sb["command"], sb.get("forbidden_flag", "--network"),
+                         sb.get("timeout", 60))
 
 
 @live

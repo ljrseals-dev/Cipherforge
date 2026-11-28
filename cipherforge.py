@@ -93,28 +93,57 @@ class Sandbox(Protocol):
 
 
 class OxeSearch:
+    """oxe's JSON API: POST /search {"query", "numResults", "contents"}.
+
+    (GET /search?q=... returns an HTML page for browsers, not JSON.)
+    oxe reports backend failures as `_error` fields instead of empty results;
+    after the air-gap, an expired cache entry makes oxe try its web backend,
+    which fails. We surface that as an error rather than "no results".
+    """
+
     def __init__(self, base: str, limit: int = 5):
         self.base, self.limit = base.rstrip("/"), limit
 
     def search(self, query: str) -> list[dict]:
-        url = f"{self.base}/search?q={urllib.parse.quote(query)}"
-        res = http_json(url)
-        items = res.get("results", res) if isinstance(res, dict) else res
-        return list(items)[: self.limit]
+        res = http_json(
+            f"{self.base}/search",
+            {"query": query, "numResults": self.limit, "contents": {"text": True}},
+        )
+        if res.get("_error"):
+            raise RuntimeError(
+                f"oxe backend error ({res.get('_error_kind')}): cache miss/expired "
+                "and no web backend reachable"
+            )
+        return list(res.get("results", []))[: self.limit]
 
 
-class CmdRag:
-    """guard-rag via command template, e.g. 'guard-rag query --airgap {q}'."""
+class GuardRagSdk:
+    """guard-rag Python SDK: retrieval only (no LLM call, no network).
 
-    def __init__(self, template: str, timeout: int = 120):
-        self.template, self.timeout = template, timeout
+    build_rag_chain(file_paths, ollama_host=..., storage_dir=...) indexes
+    documents (cached by content hash); we then call the chain's retriever
+    directly so retrieval never invokes an LLM. Embeddings: set
+    GUARDRAG_EMBEDDING_PROVIDER=ollama (nomic-embed-text) so nothing is
+    downloaded at runtime; the default FastEmbed model downloads on first use.
+    """
+
+    def __init__(self, paths: list[str], ollama_host: str, model: str,
+                 storage_dir: str, k: int = 4):
+        import os
+
+        assert_loopback(ollama_host)
+        os.environ.setdefault("GUARDRAG_EMBEDDING_PROVIDER", "ollama")
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        from guardrag.rag.core import build_rag_chain  # lazy: heavy import
+
+        _, self.chain = build_rag_chain(
+            paths, model=model, ollama_host=ollama_host, storage_dir=storage_dir
+        )
+        self.k = k
 
     def query(self, question: str) -> list[str]:
-        argv = [a.replace("{q}", question) for a in shlex.split(self.template)]
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=self.timeout)
-        if p.returncode != 0:
-            raise RuntimeError(f"rag failed: {p.stderr[:200]}")
-        return [s for s in p.stdout.split("\n\n") if s.strip()]
+        docs = self.chain.retriever.invoke(question)
+        return [d.page_content for d in docs[: self.k]]
 
 
 class OllamaLLM:
@@ -129,18 +158,46 @@ class OllamaLLM:
         return res.get("response", "")
 
 
-class CmdSandbox:
-    """exec-sandbox (or microsandbox) via command template.
+class ExecSandboxApi:
+    """exec-sandbox Python API with allow_network=False passed explicitly.
 
-    Template placeholders: {lang}, {file}. Network MUST be disabled; the
-    template must contain the configured no-network flag or we refuse to run.
+    Preferred over the CLI: network-off is stated in code, not left to a
+    default. UNTESTED here (needs QEMU/KVM); verify result attribute names
+    against your installed exec-sandbox version.
     """
 
-    def __init__(self, template: str, no_network_flag: str, timeout: int = 60):
-        if no_network_flag not in template:
+    def __init__(self, timeout: int = 60):
+        self.timeout = timeout
+
+    def run(self, language: str, code: str) -> SandboxResult:
+        import asyncio
+
+        from exec_sandbox import Scheduler  # lazy import
+
+        async def go():
+            async with Scheduler() as sch:
+                return await sch.run(code=code, language=language, allow_network=False)
+
+        r = asyncio.run(asyncio.wait_for(go(), self.timeout))
+        return SandboxResult(
+            getattr(r, "exit_code", 0), getattr(r, "stdout", ""), getattr(r, "stderr", "")
+        )
+
+
+class CmdSandbox:
+    """exec-sandbox CLI (`sbx run <file>`) via command template.
+
+    Placeholder: {file}. exec-sandbox disables networking by default and
+    enables it only with `--network`, so we refuse any template containing
+    the forbidden flag.
+    """
+
+    def __init__(self, template: str, forbidden_flag: str = "--network",
+                 timeout: int = 60):
+        if forbidden_flag in shlex.split(template):
             raise PolicyViolation(
-                "sandbox command template lacks the no-network flag "
-                f"({no_network_flag!r}); refusing to construct"
+                f"sandbox command template enables networking ({forbidden_flag!r}); "
+                "refusing to construct"
             )
         self.template, self.timeout = template, timeout
 
@@ -239,15 +296,19 @@ class Orchestrator:
 
 def build(cfg_path: str = "config.toml") -> Orchestrator:
     cfg = tomllib.loads(Path(cfg_path).read_text())
+    sb = cfg["sandbox"]
+    sandbox = (
+        ExecSandboxApi(sb.get("timeout", 60))
+        if sb.get("kind", "cli") == "api"
+        else CmdSandbox(sb["command"], sb.get("forbidden_flag", "--network"),
+                        sb.get("timeout", 60))
+    )
     return Orchestrator(
         search=OxeSearch(cfg["search"]["base_url"], cfg["search"].get("limit", 5)),
-        rag=CmdRag(cfg["rag"]["command"]),
+        rag=GuardRagSdk(cfg["rag"]["paths"], cfg["llm"]["base_url"],
+                        cfg["llm"]["model"], cfg["rag"]["storage_dir"]),
         llm=OllamaLLM(cfg["llm"]["base_url"], cfg["llm"]["model"]),
-        sandbox=CmdSandbox(
-            cfg["sandbox"]["command"],
-            cfg["sandbox"]["no_network_flag"],
-            cfg["sandbox"].get("timeout", 60),
-        ),
+        sandbox=sandbox,
         audit=Audit(Path(cfg["audit"]["path"])),
         canaries=cfg.get("canaries", {}).get("strings", []),
     )
