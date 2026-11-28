@@ -27,3 +27,10 @@ path = "logs/audit.jsonl"
 
 [canaries]
 strings = ["CF-CANARY-7f3a91c2"]   # also embed in cached docs for exfil tests
+
+[restore]
+store = ".cipherforge_restore"
+# retention: number of points to keep after explicit prune (never auto-delete)
+retention = 50
+# OS-level adapter (Btrfs/ZFS/Timeshift) is off by default and refuses unsupported FS
+os_adapter = false

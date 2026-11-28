@@ -5,6 +5,8 @@ Steps marked **[verified]** match the tool's own docs or source as of Nov 2026. 
 ## 0. What you are running
 A local orchestrator (`cipherforge.py`) that, for each question: searches oxe's cache, retrieves chunks from your guard-rag index, asks a local Ollama model to write a short Python program, runs it in an exec-sandbox microVM with no network, and asks the model for a final answer. The model never gets a network or file tool.
 
+**Restore points:** snapshot the CipherForge environment, describe a failure, and let the local model suggest which point to roll back to. The orchestrator validates the id and only restores after you confirm.
+
 ## 1. Prerequisites
 - Python 3.11+ (uses `tomllib`), `uv`, and Ollama.
 - QEMU (`apt install qemu-system` or `brew install qemu`). Linux needs `/dev/kvm`; macOS uses HVF. Without hardware virtualization QEMU falls back to slow emulation.
@@ -43,10 +45,14 @@ This builds the FAISS index in `.guardrag_storage`, keyed by file contents. Re-r
 ## 4. Configure
 Edit `config.toml`: `[rag] paths/storage_dir`, `[llm] model`, and `[sandbox] kind`. Use `kind = "api"` to pass `allow_network=False` in code **[untested]**, or `kind = "cli"` with `sbx run {file}`. Never add `--network` to the template; the orchestrator refuses to start if you do.
 
+`[restore]` controls the content-addressed store path and retention hint. OS-level adapter stays off by default.
+
 ## 5. Tor (optional, for any online step)
 Linux **[verified]**: `scripts/setup_linux.sh tor`, then `python3 scripts/tor_verify.py`. This runs `sudo ttp start --no-ipv6`, `ttp status`, and `ttp check`. If network rules get stuck, run `sudo ./scripts/restore-network.sh` from the TTP repo.
 macOS: `scripts/setup_macos.sh` installs Homebrew `tor` (SOCKS on 127.0.0.1:9050). Only programs you point at the proxy use Tor. Check it with `python3 scripts/tor_verify.py --socks`.
 Do not use Tor Browser while TTP is active (double hop). A passing check does not prove anonymity.
+
+`scripts/tor_verify.py` also lists non-loopback established sockets (process-level via `ss -tpn` when available) for operator review.
 
 ## 6. Go offline
 1. Confirm steps 3a and 3b finished.
@@ -59,14 +65,36 @@ python3 cipherforge.py "your research question"
 ```
 Each run appends to `logs/audit.jsonl` (query, search count, rag count, sandbox start/finish, canary hits).
 
-## 8. Test
+## 8. Restore points
 ```
-pytest              # 17 unit tests; run anywhere
+python restore.py create "tests passing"          # records whether pytest passed
+python restore.py list
+python restore.py suggest "something broke after cache refresh"
+python restore.py apply <id>                      # always takes a pre-restore snapshot first
+python restore.py undo                            # applies the latest pre-restore point
+python restore.py diff <id>
+```
+- The LLM is given only the list of manifests and your problem description; it must return an existing id. Invalid ids are rejected.
+- You must type `yes` (or pass `--yes`) before any apply/undo.
+- Snapshots are never auto-deleted. Prune manually after reviewing retention.
+
+Optional OS-level adapter (`OsSnapshotAdapter`) is off by default. When enabled it requires root and a supported filesystem (Btrfs/ZFS or Timeshift); otherwise it raises `PolicyViolation`. Real CLI invocations are **UNVERIFIED**.
+
+## 9. Test
+```
+pytest              # 25+ unit tests; run anywhere
 pytest -m live      # 4 containment tests: sandbox DNS, TCP to 1.1.1.1, host file and home reads
 ```
-Run the live tests on the provisioned machine. Not implemented: the 24-hour soak test and the nftables-flush watchdog test.
+Run the live tests on the provisioned machine.
 
-## 9. Troubleshooting
+**Operator-only (real machine):**
+```
+python scripts/soak_test.py --hours 24 --interval 300
+# root on a disposable VM only:
+sudo bash scripts/ttp_flush_test.sh
+```
+
+## 10. Troubleshooting
 | Symptom | Likely cause |
 |---|---|
 | `oxe backend error` | Cache entry expired or missing and oxe has no web access. Re-warm the cache online. |
@@ -75,6 +103,7 @@ Run the live tests on the provisioned machine. Not implemented: the 24-hour soak
 | guard-rag tries to download a model | `GUARDRAG_EMBEDDING_PROVIDER` is not `ollama`, or `nomic-embed-text` is not pulled. |
 | `sbx` very slow | No KVM/HVF, so QEMU is emulating. |
 | No network after `ttp stop` | Run TTP's `restore-network.sh`. |
+| restore suggest returns NONE | Model invented an id, or no points exist. Check `restore.py list`. |
 
-## 10. Not covered
-microsandbox, IronClaw, LocalForge, Velune, nullsink, Ratriyx and the CVE in the original spec were not verified and have no adapters here.
+## 11. Not covered / untested
+microsandbox, IronClaw, LocalForge, Velune, nullsink, Ratriyx and the CVE in the original spec were not verified and have no adapters here. OS snapshot CLIs are detect-and-refuse only. oxe long-TTL behaviour remains unconfirmed until tested offline past 24 h.

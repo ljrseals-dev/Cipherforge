@@ -53,6 +53,27 @@ def direct_connections() -> list[str]:
     return ["(could not run ss/netstat)"]
 
 
+def no_clearnet_processes(exclude_loopback: bool = True) -> list[str]:
+    """List processes that appear to have non-loopback TCP connections.
+
+    Heuristic only (uses ss -tpn when available). Does not prove anonymity.
+    Operator must review the list.
+    """
+    suspects: list[str] = []
+    try:
+        out = subprocess.run(
+            ["ss", "-tpnH", "state", "established"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+        for line in out.splitlines():
+            if exclude_loopback and ("127.0.0.1" in line or "[::1]" in line):
+                continue
+            suspects.append(line.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return suspects
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--socks", action="store_true")
@@ -76,6 +97,12 @@ def main() -> int:
     print(f"INFO  {len(conns)} established non-loopback connection(s); review for anything not Tor:")
     for c in conns[:20]:
         print("      " + c)
+    suspects = no_clearnet_processes()
+    print(f"INFO  process-level non-loopback established sockets (ss -tpn): {len(suspects)}")
+    for s in suspects[:15]:
+        print("      " + s)
+    if not suspects:
+        print("INFO  no non-loopback process sockets reported by ss")
     return 0 if ok else 1
 
 
